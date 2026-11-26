@@ -106,6 +106,57 @@ func (s *EventRemoteLogSet) unmarshalLogs(logger runtime.Logger, logStrs []strin
 	return entries, nil
 }
 
+// GameServerFeatureSaveLoadout is the registration feature of a game server
+// that saves every loadout change itself with GameServerSaveLoadout (Echo-RS).
+const GameServerFeatureSaveLoadout = "save_loadout"
+
+// gameServerSavesLoadouts is whether the match's game server saves every
+// loadout change itself, exactly and per slot: a NativeSupport (NEVR) server,
+// or one that registered the save_loadout feature (Echo-RS). A stock server
+// does not, so the client's item_equipped remote log is the only record of an
+// equip there.
+func gameServerSavesLoadouts(label *MatchLabel) bool {
+	return label != nil && label.GameServer != nil &&
+		(label.GameServer.NativeSupport || slices.Contains(label.GameServer.Features, GameServerFeatureSaveLoadout))
+}
+
+// remoteLogPlaySessionIDs is the sessions a remote log's sender may be in a
+// match on: the sending session, then its lobby session when it has its own.
+// The game sends remote logs on its login connection and joins matches on its
+// lobby connection (LobbySession, evr_session.go), and the match service
+// stream is keyed by the session that joined.
+func remoteLogPlaySessionIDs(registry SessionRegistry, sessionID uuid.UUID) []uuid.UUID {
+	ids := []uuid.UUID{sessionID}
+	if registry == nil || sessionID.IsNil() {
+		return ids
+	}
+	session := registry.Get(sessionID)
+	if session == nil {
+		return ids
+	}
+	params, ok := LoadParams(session.Context())
+	if !ok || params.lobbySession == nil || params.lobbySession.ID() == sessionID {
+		return ids
+	}
+	return append(ids, params.lobbySession.ID())
+}
+
+// remoteLogEquipSavedByServer is whether the sender is in a match whose game
+// server saves loadouts itself (gameServerSavesLoadouts).
+func remoteLogEquipSavedByServer(ctx context.Context, nk runtime.NakamaModule, registry SessionRegistry, sessionID uuid.UUID) bool {
+	for _, id := range remoteLogPlaySessionIDs(registry, sessionID) {
+		matchID, _, err := GetMatchIDBySessionID(nk, id)
+		if err != nil || matchID.IsNil() {
+			continue
+		}
+		label, err := MatchLabelByID(ctx, nk, matchID)
+		if err == nil && gameServerSavesLoadouts(label) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *EventRemoteLogSet) Process(ctx context.Context, logger runtime.Logger, dispatcher *EventDispatcher) error {
 	var (
 		db              = dispatcher.db
@@ -304,11 +355,17 @@ func (s *EventRemoteLogSet) Process(ctx context.Context, logger runtime.Logger, 
 				continue
 			}
 
-			// NEVR (non-legacy) servers already persist loadout equips themselves.
-			if matchID, _, err := GetMatchIDBySessionID(nk, uuid.FromStringOrNil(s.SessionID)); err == nil && !matchID.IsNil() {
-				if label, err := MatchLabelByID(ctx, nk, matchID); err == nil && label != nil && label.GameServer != nil && label.GameServer.NativeSupport {
-					continue
-				}
+			// NEVR servers, and servers that registered the save_loadout
+			// feature (Echo-RS), save every slot exactly themselves. This log
+			// only says what was equipped, not into which slot, so writing it
+			// too would put a guessed copy over the server's save.
+			//
+			// The match is looked up through every session the sender plays
+			// on: the client sends remote logs on its login connection but
+			// joins matches on its lobby connection, so a lookup of the login
+			// session alone never found the match.
+			if remoteLogEquipSavedByServer(ctx, nk, sessionRegistry, uuid.FromStringOrNil(s.SessionID)) {
+				continue
 			}
 
 			category, name, err := msg.GetEquippedCustomization()
